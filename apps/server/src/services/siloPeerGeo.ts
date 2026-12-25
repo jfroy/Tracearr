@@ -2,6 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { get } from 'node:https';
 import { BlockList, isIP } from 'node:net';
 import { geoipService, NULL_LOCATION } from './geoip.js';
+import { lookupGeoIP } from './plexGeoip.js';
 import type { SessionGeo } from './serverLocations.js';
 
 const overlay = new BlockList();
@@ -55,7 +56,7 @@ export async function peerGeo(ip: string, resolve = currentAddress): Promise<Ses
   try {
     const addr = await resolve(ip);
     if (addr && isIP(addr) && !isOverlay(addr) && !geoipService.isPrivateIP(addr)) {
-      return { ...geoipService.lookup(addr), isLocal: false };
+      return { ...(await lookupGeoIP(addr, false)), isLocal: false };
     }
   } catch {
     // A disconnected plugin must not interrupt polling or retain an old location.
