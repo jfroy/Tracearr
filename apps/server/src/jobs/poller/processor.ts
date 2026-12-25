@@ -40,6 +40,7 @@ import { isLeader } from '../../services/leaderLease.js';
 import { requestSyncForUnknownKeys } from '../../services/libraryEventSync.js';
 import { isLiveRow } from '../../services/liveServers.js';
 import type { CacheService, PubSubService, TerminationCooldown } from '../../services/cache.js';
+import { usesPeerGeo, peerGeo, peerFields } from '../../services/siloPeerGeo.js';
 import { geoipService } from '../../services/geoip.js';
 import { createMediaServerClient } from '../../services/mediaServer/index.js';
 import { serverWatchedThreshold } from '../../services/mediaServer/byServerType.js';
@@ -647,12 +648,13 @@ function stateThroughBuffering(
 /** A relayed client has no address of its own, so it is labeled instead of placed. */
 function placeSession(
   processed: ProcessedSession,
-  serverId: string,
+  server: Pick<ServerWithToken, 'id' | 'type'>,
   usePlexGeoip: boolean
 ): Promise<SessionGeo> {
+  if (usesPeerGeo(server, processed.ipAddress)) return peerGeo(processed.ipAddress);
   return processed.relayed
     ? Promise.resolve(RELAYED_SESSION_GEO)
-    : resolveSessionGeo(processed.ipAddress, serverId, usePlexGeoip);
+    : resolveSessionGeo(processed.ipAddress, server.id, usePlexGeoip);
 }
 
 /**
@@ -811,7 +813,7 @@ async function resolvePendingSession(
     return { status: 'still-pending', updatedSession: buildPendingActiveSession(updatedData) };
   }
 
-  const geo = await placeSession(processed, server.id, usePlexGeoip);
+  const geo = await placeSession(processed, server, usePlexGeoip);
   const createResult = await cacheService.withSessionCreateLock(
     server.id,
     processed.sessionKey,
@@ -1407,7 +1409,7 @@ async function processServerSessions(
           }
 
           // Get GeoIP location (uses Plex API if enabled, falls back to MaxMind)
-          const geo = await placeSession(processed, server.id, usePlexGeoip);
+          const geo = await placeSession(processed, server, usePlexGeoip);
 
           const createResult = await cacheService.withSessionCreateLock<
             | { rediscovered: typeof sessions.$inferSelect }
@@ -1621,6 +1623,7 @@ async function processServerSessions(
 
           // Skip the GeoIP lookup when the IP matches the existing row - reuse its geo data.
           const geo: SessionGeo =
+            !usesPeerGeo(server, processed.ipAddress) &&
             existingSession?.ipAddress === processed.ipAddress
               ? {
                   city: existingSession.geoCity,
@@ -1635,7 +1638,7 @@ async function processServerSessions(
                   asnOrganization: existingSession.geoAsnOrganization,
                   isLocal: existingSession.isLocal ?? geoipService.isPrivateIP(processed.ipAddress),
                 }
-              : await placeSession(processed, server.id, usePlexGeoip);
+              : await placeSession(processed, server, usePlexGeoip);
 
           if (!existingSession) {
             // Issue #120: Stale cache entry - session key is in Redis but no active session exists in DB
@@ -1930,8 +1933,20 @@ async function processServerSessions(
             );
           }
 
+          // An overlay address can stay constant across network and relay changes.
+          const placement =
+            usesPeerGeo(server, processed.ipAddress) ||
+            usesPeerGeo(server, existingSession.ipAddress)
+              ? peerFields(processed.ipAddress, geo)
+              : undefined;
+          const moved =
+            placement &&
+            (Object.keys(placement) as Array<keyof typeof placement>).some(
+              (k) => placement[k] !== existingSession[k]
+            );
           // Build base update payload
           const updatePayload: Partial<typeof sessions.$inferInsert> = {
+            ...placement,
             state: newState,
             quality: processed.quality,
             bitrate: processed.bitrate,
@@ -2020,7 +2035,7 @@ async function processServerSessions(
           // Guarded by isNull(stoppedAt): a stop racing this write must not
           // resurrect the session into updatedSessions/cache.
           let wasStoppedConcurrently = false;
-          if (hasChanges || flushElapsed || mediaFilledIn) {
+          if (moved || hasChanges || flushElapsed || mediaFilledIn) {
             const updateResult = await db
               .update(sessions)
               .set(updatePayload)
