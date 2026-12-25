@@ -6,6 +6,8 @@
 
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { SESSION_LIMITS } from '@tracearr/shared';
+import * as peer from '../../../services/siloPeerGeo.js';
+import { NULL_LOCATION } from '../../../services/geoip.js';
 import silo from '../../../test/mediaServerResponses/silo.json' with { type: 'json' };
 import tofa from '../../../test/mediaServerResponses/tofa.json' with { type: 'json' };
 
@@ -881,6 +883,40 @@ describe('Silo sessions in the poller', () => {
 
   afterEach(() => {
     serverRow.type = 'tofa';
+  });
+
+  it('refreshes geo on a stable overlay address and clears it on relay', async () => {
+    const ipAddress = '100.64.0.1';
+    vi.stubEnv('SILO_PEER_GEO_URL', 'https://example.test');
+    const lookup = vi.spyOn(peer, 'peerGeo');
+    try {
+      mockCreateMediaServerClient.mockReturnValue(
+        fakeSiloClient({
+          getSessions: vi.fn(async () => [
+            parseSiloSession({ ...restarted, client_ip: ipAddress }, 'iPhone'),
+          ]),
+        })
+      );
+      const row = {
+        ...existingRow({ id: 'session-a', sessionKey: restarted.session_id, state: 'playing' }),
+        ratingKey: listed.media_item_id,
+        deviceId: listed.device_id,
+        ipAddress,
+        geoCity: 'Boston',
+      };
+      cacheService.getAllActiveSessions?.mockResolvedValue([{ ...row, serverId: 'server-1' }]);
+      mockBatchFindActiveSessionsByKey.mockResolvedValue(new Map([[row.sessionKey, [row]]]));
+      for (const city of ['Paris', null]) {
+        lookup.mockResolvedValueOnce({ ...NULL_LOCATION, city, isLocal: false });
+        await triggerServerPoll('server-1');
+        expect(mockSetPayloads.at(-1)).toMatchObject({ ipAddress, geoCity: city, isLocal: false });
+        row.geoCity = city ?? '';
+      }
+      expect(lookup).toHaveBeenCalledTimes(2);
+    } finally {
+      lookup.mockRestore();
+      vi.unstubAllEnvs();
+    }
   });
 
   it('opens a play for each session id Silo lists on one account and device', async () => {

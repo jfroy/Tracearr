@@ -18,7 +18,7 @@ export interface GeoLocation {
   asnOrganization: string | null;
 }
 
-const NULL_LOCATION: GeoLocation = {
+export const NULL_LOCATION: GeoLocation = {
   city: null,
   region: null,
   country: null,
